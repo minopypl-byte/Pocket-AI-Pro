@@ -1,312 +1,302 @@
 
 import os
-import math
+import logging
 from telegram import Update, ReplyKeyboardMarkup
 from telegram.ext import (
-    Application, CommandHandler, ContextTypes
+    Application,
+    CommandHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
 )
 
+logging.basicConfig(level=logging.INFO)
 TOKEN = os.getenv("TELEGRAM_TOKEN")
 
-# عدد الدورات التجريبية لكل مستخدم
 cycles = {}
+
+KEYBOARD = ReplyKeyboardMarkup(
+    [
+        ["📊 تحليل الأسعار", "📚 الاستراتيجيات"],
+        ["🔄 دورة تجريبية", "📈 الحالة"],
+        ["♻️ إعادة العداد", "❓ المساعدة"],
+    ],
+    resize_keyboard=True
+)
+
 
 def ema(values, period):
     if len(values) < period:
         return None
     result = sum(values[:period]) / period
-    alpha = 2 / (period + 1)
-    for value in values[period:]:
-        result = value * alpha + result * (1 - alpha)
+    multiplier = 2 / (period + 1)
+    for price in values[period:]:
+        result = (price - result) * multiplier + result
     return result
+
 
 def sma(values, period):
     if len(values) < period:
         return None
     return sum(values[-period:]) / period
 
+
 def rsi(values, period=14):
-    if len(values) <= period:
+    if len(values) < period + 1:
         return None
-    changes = [values[i] - values[i-1]
-               for i in range(1, len(values))]
-    gains = [max(x, 0) for x in changes[-period:]]
-    losses = [max(-x, 0) for x in changes[-period:]]
-    avg_gain = sum(gains) / period
-    avg_loss = sum(losses) / period
-    if avg_loss == 0:
+
+    changes = [
+        values[i] - values[i - 1]
+        for i in range(len(values) - period, len(values))
+    ]
+
+    gains = sum(max(x, 0) for x in changes) / period
+    losses = sum(max(-x, 0) for x in changes) / period
+
+    if losses == 0:
         return 100
-    return 100 - (100 / (1 + avg_gain / avg_loss))
+
+    return 100 - (100 / (1 + gains / losses))
+
 
 def analyze(prices):
     if len(prices) < 30:
-        return None
-
-    e9 = ema(prices, 9)
-    e21 = ema(prices, 21)
-    e12 = ema(prices, 12)
-    e26 = ema(prices, 26)
-    r = rsi(prices)
-
-    middle = sma(prices, 20)
-    recent = prices[-20:]
-    variance = sum((x - middle) ** 2 for x in recent) / 20
-    deviation = math.sqrt(variance)
-
-    upper = middle + 2 * deviation
-    lower = middle - 2 * deviation
+        return "❌ لازم تدخل 30 سعر على الأقل."
 
     signals = []
 
-    # 1 - EMA trend
-    signals.append(
-        "UP" if e9 > e21 else "DOWN"
-    )
+    # 1. EMA 9 / 21
+    e9 = ema(prices, 9)
+    e21 = ema(prices, 21)
+    signals.append(1 if e9 > e21 else -1)
 
-    # 2 - RSI
-    signals.append(
-        "UP" if r < 30 else "DOWN" if r > 70 else "NEUTRAL"
-    )
+    # 2. RSI
+    rv = rsi(prices)
+    if rv is None:
+        signals.append(0)
+    elif rv < 30:
+        signals.append(1)
+    elif rv > 70:
+        signals.append(-1)
+    else:
+        signals.append(0)
 
-    # 3 - MACD
-    macd = e12 - e26
-    signals.append(
-        "UP" if macd > 0 else "DOWN"
-    )
+    # 3. MACD
+    macd = ema(prices, 12) - ema(prices, 26)
+    signals.append(1 if macd > 0 else -1 if macd < 0 else 0)
 
-    # 4 - Bollinger Bands
-    signals.append(
-        "UP" if prices[-1] < lower else
-        "DOWN" if prices[-1] > upper else "NEUTRAL"
-    )
+    # 4. Bollinger Bands
+    middle = sma(prices, 20)
+    variance = sum((x - middle) ** 2 for x in prices[-20:]) / 20
+    deviation = variance ** 0.5
+    if prices[-1] < middle - 2 * deviation:
+        signals.append(1)
+    elif prices[-1] > middle + 2 * deviation:
+        signals.append(-1)
+    else:
+        signals.append(0)
 
-    # 5 - Stochastic approximation
-    high = max(prices[-14:])
-    low = min(prices[-14:])
+    # 5. Stochastic approximation
+    recent = prices[-14:]
+    low, high = min(recent), max(recent)
     stoch = 50 if high == low else (
         (prices[-1] - low) / (high - low) * 100
     )
+    signals.append(1 if stoch < 20 else -1 if stoch > 80 else 0)
+
+    # 6. Momentum
     signals.append(
-        "UP" if stoch < 20 else
-        "DOWN" if stoch > 80 else "NEUTRAL"
+        1 if prices[-1] > prices[-5]
+        else -1 if prices[-1] < prices[-5]
+        else 0
     )
 
-    # 6 - Momentum
+    # 7. Support and resistance approximation
+    support = min(prices[-20:])
+    resistance = max(prices[-20:])
+    if prices[-1] <= support * 1.002:
+        signals.append(1)
+    elif prices[-1] >= resistance * 0.998:
+        signals.append(-1)
+    else:
+        signals.append(0)
+
+    # 8. SMA 10 / 20
     signals.append(
-        "UP" if prices[-1] > prices[-5] else "DOWN"
+        1 if sma(prices, 10) > sma(prices, 20)
+        else -1 if sma(prices, 10) < sma(prices, 20)
+        else 0
     )
 
-    # 7 - Support and resistance approximation
+    # 9. Price action
     signals.append(
-        "UP" if prices[-1] > min(prices[-10:]) else
-        "DOWN" if prices[-1] < max(prices[-10:]) else "NEUTRAL"
+        1 if prices[-1] > prices[-2] > prices[-3]
+        else -1 if prices[-1] < prices[-2] < prices[-3]
+        else 0
     )
 
-    # 8 - SMA trend
-    s10 = sma(prices, 10)
-    s20 = sma(prices, 20)
-    signals.append("UP" if s10 > s20 else "DOWN")
-
-    # 9 - Short-term price movement
+    # 10. Combined trend
     signals.append(
-        "UP" if prices[-1] > prices[-2] else "DOWN"
+        1 if e9 > e21 and prices[-1] > middle
+        else -1 if e9 < e21 and prices[-1] < middle
+        else 0
     )
 
-    # 10 - Combined trend
-    signals.append(
-        "UP" if e9 > e21 and macd > 0 else
-        "DOWN" if e9 < e21 and macd < 0 else "NEUTRAL"
+    up = signals.count(1)
+    down = signals.count(-1)
+    neutral = signals.count(0)
+
+    up_percent = up * 10
+    down_percent = down * 10
+
+    if up >= 7:
+        decision = "🟢 الاتجاه الصاعد أقوى"
+    elif down >= 7:
+        decision = "🔴 الاتجاه الهابط أقوى"
+    else:
+        decision = "⚪ لا تدخل: الإشارات غير متوافقة"
+
+    return (
+        "📊 تحليل Pocket AI Pro\n\n"
+        f"🟢 إشارات صعود: {up}/10 ({up_percent}%)\n"
+        f"🔴 إشارات هبوط: {down}/10 ({down_percent}%)\n"
+        f"⚪ محايدة: {neutral}/10\n\n"
+        f"📈 RSI: {rv:.2f}\n"
+        f"📉 EMA 9: {e9:.5f}\n"
+        f"📉 EMA 21: {e21:.5f}\n\n"
+        f"🎯 النتيجة: {decision}\n\n"
+        "⚠️ النسب تعبر عن توافق المؤشرات فقط، "
+        "وليست احتمال ربح مضمون."
     )
 
-    up = signals.count("UP")
-    down = signals.count("DOWN")
-    neutral = signals.count("NEUTRAL")
-
-    return signals, up, down, neutral
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    keyboard = [
-        ["📊 الاستراتيجيات", "ℹ️ المساعدة"],
-        ["🧪 حالة الدورات", "🔄 إعادة الدورات"]
-    ]
-
     await update.message.reply_text(
-        "🤖 مرحبا بك في Pocket AI Pro\n\n"
-        "10 استراتيجيات للتحليل الفني.\n"
-        "تحليل الأسعار وإحصائيات الإشارات.\n"
-        "اختبار 10 دورات تجريبية.\n\n"
-        "⚠️ البوت لا ينفذ صفقات حقيقية.",
-        reply_markup=ReplyKeyboardMarkup(
-            keyboard, resize_keyboard=True
-        )
+        "🔥 مرحبا بك في Pocket AI Pro\n\n"
+        "بوت تحليل تجريبي يحتوي على 10 استراتيجيات.\n"
+        "أرسل 30 سعرا أو أكثر مفصولة بفواصل لتحليلها.",
+        reply_markup=KEYBOARD
     )
+
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "📌 طريقة الاستخدام:\n\n"
-        "/analyze 1,2,3,...\n\n"
-        "أدخل 30 سعراً أو أكثر بالترتيب من الأقدم إلى الأحدث.\n"
-        "مثال:\n"
-        "/analyze 1.10,1.11,1.12,...\n\n"
-        "/cycle - تسجيل دورة تجريبية\n"
-        "/status - حالة الدورات\n"
-        "/reset - إعادة العداد\n"
-        "/strategies - عرض الاستراتيجيات"
+        "📌 طريقة الاستخدام:\n"
+        "/start - البداية\n"
+        "/strategies - الاستراتيجيات\n"
+        "/analyze - شرح التحليل\n"
+        "/cycle - دورة تجريبية\n"
+        "/status - الحالة\n"
+        "/reset - إعادة العداد\n\n"
+        "أرسل 30 سعرا أو أكثر مفصولة بفواصل."
     )
+
 
 async def strategies(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "📊 الاستراتيجيات العشرة:\n\n"
-        "1. EMA 9/21\n"
-        "2. RSI 14\n"
-        "3. MACD\n"
-        "4. Bollinger Bands\n"
-        "5. Stochastic\n"
-        "6. Momentum\n"
-        "7. Support & Resistance\n"
-        "8. SMA 10/20\n"
-        "9. Price Action\n"
-        "10. Combined Trend\n\n"
-        "النسب تقيس توافق الإشارات فقط، "
-        "وليست احتمالات ربح مؤكدة."
+        "📚 الاستراتيجيات العشر:\n\n"
+        "1️⃣ EMA 9/21\n"
+        "2️⃣ RSI 14\n"
+        "3️⃣ MACD\n"
+        "4️⃣ Bollinger Bands\n"
+        "5️⃣ Stochastic\n"
+        "6️⃣ Momentum\n"
+        "7️⃣ Support & Resistance\n"
+        "8️⃣ SMA 10/20\n"
+        "9️⃣ Price Action\n"
+        "🔟 Combined Trend\n\n"
+        "كلها أدوات تحليل وليست ضمانا للربح."
     )
 
-async def analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    raw = " ".join(context.args)
-
-    try:
-        prices = [
-            float(x.strip())
-            for x in raw.replace(" ", "").split(",")
-            if x.strip()
-        ]
-    except ValueError:
-        await update.message.reply_text(
-            "❌ الأسعار غير صحيحة. استعمل أرقاماً مفصولة بفواصل."
-        )
-        return
-
-    if len(prices) < 30:
-        await update.message.reply_text(
-            "❌ نحتاج 30 سعراً على الأقل للتحليل."
-        )
-        return
-
-    result = analyze(prices)
-    signals, up, down, neutral = result
-
-    lines = [
-        "🤖 Pocket AI Pro",
-        "📊 نتيجة التحليل:",
-        "",
-        f"🟢 توافق الصعود: {up * 10}%",
-        f"🔴 توافق الهبوط: {down * 10}%",
-        f"⚪ إشارات محايدة: {neutral}",
-        "",
-        "تفاصيل الاستراتيجيات:"
-    ]
-
-    for i, signal in enumerate(signals, 1):
-        emoji = {"UP": "🟢", "DOWN": "🔴", "NEUTRAL": "⚪"}[signal]
-        name = {
-            1: "EMA", 2: "RSI", 3: "MACD",
-            4: "Bollinger", 5: "Stochastic",
-            6: "Momentum", 7: "Support/Resistance",
-            8: "SMA", 9: "Price Action",
-            10: "Combined AI"
-        }[i]
-        lines.append(f"{i}. {name}: {emoji}")
-
-    if up >= 7:
-        decision = "ميل صعودي في الإشارات"
-    elif down >= 7:
-        decision = "ميل هبوطي في الإشارات"
-    else:
-        decision = "الإشارات متضاربة - لا توجد أفضلية واضحة"
-
-    lines.extend([
-        "",
-        "📌 " + decision,
-        "",
-        "⚠️ هذا توافق مؤشرات تاريخية وليس توقعاً مضموناً."
-    ])
-
-    await update.message.reply_text("\n".join(lines))
 
 async def cycle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    current = cycles.get(user_id, 0)
+    cycles[user_id] = cycles.get(user_id, 0)
 
-    if current >= 10:
+    if cycles[user_id] >= 10:
         await update.message.reply_text(
-            "🛑 انتهت الدورات العشرة.\n"
-            "استعمل /reset لإعادة الاختبار."
+            "⛔ وصلت إلى 10 دورات تجريبية. استعمل /reset للبدء من جديد."
         )
         return
 
-    current += 1
-    cycles[user_id] = current
+    cycles[user_id] += 1
+    await update.message.reply_text(
+        f"🔄 الدورة التجريبية: {cycles[user_id]}/10\n"
+        "هذه مجرد متابعة للعداد، ولا تنفذ أي صفقة."
+    )
 
-    if current == 10:
-        message = (
-            "🛑 اكتملت 10 دورات تجريبية.\n"
-            "توقف النظام تلقائياً."
-        )
-    else:
-        message = f"🧪 الدورة {current}/10 مسجلة."
-
-    await update.message.reply_text(message)
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    current = cycles.get(user_id, 0)
-
+    count = cycles.get(user_id, 0)
     await update.message.reply_text(
-        f"📊 الدورات المسجلة: {current}/10\n"
-        f"المتبقي: {10-current}\n"
-        + ("🛑 متوقف" if current >= 10 else "🟢 الاختبار متاح")
+        f"📈 الحالة: يعمل\n"
+        f"🔄 الدورات التجريبية: {count}/10\n"
+        "🤖 تحليل الأسعار: متاح\n"
+        "💰 تنفيذ الصفقات: غير متاح"
     )
+
 
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cycles[update.effective_user.id] = 0
+    await update.message.reply_text("♻️ تم تصفير عداد الدورات التجريبية.")
+
+
+async def analyze_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🔄 تم تصفير عداد الاختبار.\n"
-        "تقدر تبدأ 10 دورات جديدة."
+        "📊 أرسل 30 سعرا أو أكثر مفصولة بفواصل.\n"
+        "مثال: 1.10,1.12,1.11,..."
     )
 
-async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    value = update.message.text
 
-    if value == "📊 الاستراتيجيات":
+async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.message.text.strip()
+
+    if message == "📚 الاستراتيجيات":
         await strategies(update, context)
-    elif value == "ℹ️ المساعدة":
-        await help_command(update, context)
-    elif value == "🧪 حالة الدورات":
+    elif message == "🔄 دورة تجريبية":
+        await cycle(update, context)
+    elif message == "📈 الحالة":
         await status(update, context)
-    elif value == "🔄 إعادة الدورات":
+    elif message == "♻️ إعادة العداد":
         await reset(update, context)
+    elif message == "❓ المساعدة":
+        await help_command(update, context)
+    elif message == "📊 تحليل الأسعار":
+        await analyze_help(update, context)
+    else:
+        try:
+            prices = [
+                float(x.strip())
+                for x in message.replace("\n", ",").split(",")
+                if x.strip()
+            ]
+            result = analyze(prices)
+            await update.message.reply_text(result)
+        except ValueError:
+            await update.message.reply_text(
+                "❌ صيغة الأسعار غير صحيحة. استعمل أرقاما مفصولة بفواصل."
+            )
+
 
 def main():
     if not TOKEN:
-        raise RuntimeError("TELEGRAM_TOKEN غير موجود في Secrets")
+        raise RuntimeError("TELEGRAM_TOKEN missing in GitHub Secrets")
 
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("strategies", strategies))
-    app.add_handler(CommandHandler("analyze", analyze_command))
+    app.add_handler(CommandHandler("analyze", analyze_help))
     app.add_handler(CommandHandler("cycle", cycle))
     app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler("reset", reset))
-    app.add_handler(
-        __import__("telegram").ext.MessageHandler(
-            __import__("telegram").ext.filters.TEXT & ~__import__("telegram").ext.filters.COMMAND,
-            buttons
-        )
-    )
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, buttons))
 
+    print("Pocket AI Pro is running...")
     app.run_polling()
+
 
 if __name__ == "__main__":
     main()
