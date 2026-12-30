@@ -1,8 +1,8 @@
 
 import os
+import time
 import asyncio
 import logging
-import time
 import requests
 
 from telegram import Update
@@ -14,48 +14,55 @@ from telegram.ext import (
 
 TOKEN = os.getenv("TELEGRAM_TOKEN")
 
-logging.basicConfig(level=logging.INFO)
-log = logging.getLogger(__name__)
-
 SYMBOLS = [
-    "BTCUSDT",
-    "ETHUSDT",
-    "BNBUSDT",
-    "SOLUSDT",
-    "XRPUSDT",
-    "DOGEUSDT",
-    "ADAUSDT",
-    "LTCUSDT",
-    "TRXUSDT",
-    "AVAXUSDT"
+    "BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT",
+    "XRPUSDT", "DOGEUSDT", "ADAUSDT", "LTCUSDT",
+    "TRXUSDT", "AVAXUSDT"
 ]
+
+SCAN_INTERVAL = 5
+TIMEFRAME = "1m"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s"
+)
+log = logging.getLogger(__name__)
 
 subscribers = set()
 market_data = {}
-running = False
+last_alert_key = None
+last_alert_time = 0
 
 
-def get_prices(symbol):
+def fetch_market(symbol):
     url = "https://api.binance.com/api/v3/klines"
 
     response = requests.get(
         url,
         params={
             "symbol": symbol,
-            "interval": "1m",
+            "interval": TIMEFRAME,
             "limit": 100
         },
-        timeout=10
+        timeout=12
     )
-
     response.raise_for_status()
-    candles = response.json()
 
-    return [
-        float(candle[4])
-        for candle in candles
-        if candle[6] < int(time.time() * 1000)
+    now = int(time.time() * 1000)
+    candles = [
+        c for c in response.json()
+        if int(c[6]) < now
     ]
+
+    if len(candles) < 30:
+        raise ValueError("Not enough closed candles")
+
+    return {
+        "close": [float(c[4]) for c in candles],
+        "high": [float(c[2]) for c in candles],
+        "low": [float(c[3]) for c in candles]
+    }
 
 
 def ema(values, period):
@@ -66,233 +73,324 @@ def ema(values, period):
     multiplier = 2 / (period + 1)
 
     for value in values[period:]:
-        result = (value - result) * multiplier + result
+        result = (
+            value - result
+        ) * multiplier + result
 
     return result
 
 
-def rsi(values, period=14):
+def calculate_rsi(values, period=14):
     changes = [
         values[i] - values[i - 1]
         for i in range(1, len(values))
     ]
 
-    gains = [max(x, 0) for x in changes[-period:]]
-    losses = [max(-x, 0) for x in changes[-period:]]
+    recent = changes[-period:]
+    gains = [max(x, 0) for x in recent]
+    losses = [max(-x, 0) for x in recent]
 
     avg_gain = sum(gains) / period
     avg_loss = sum(losses) / period
 
     if avg_loss == 0:
-        return 100
+        return 100 if avg_gain > 0 else 50
 
     rs = avg_gain / avg_loss
-    return 100 - 100 / (1 + rs)
+    return 100 - (100 / (1 + rs))
 
 
-def analyze(prices):
-    if len(prices) < 30:
-        return None
+def calculate_atr(highs, lows, closes, period=14):
+    true_ranges = []
+
+    for i in range(1, len(closes)):
+        tr = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1])
+        )
+        true_ranges.append(tr)
+
+    return sum(true_ranges[-period:]) / period
+
+
+def analyze_market(data):
+    closes = data["close"]
+    highs = data["high"]
+    lows = data["low"]
+
+    price = closes[-1]
+
+    ema9 = ema(closes, 9)
+    ema21 = ema(closes, 21)
+    ema12 = ema(closes, 12)
+    ema26 = ema(closes, 26)
+
+    rsi = calculate_rsi(closes)
+    macd = ema12 - ema26
+
+    sma10 = sum(closes[-10:]) / 10
+    sma20 = sum(closes[-20:]) / 20
 
     votes = []
 
-    # 1 EMA
     votes.append(
-        1 if ema(prices, 9) > ema(prices, 21) else -1
+        1 if ema9 > ema21 else -1
     )
 
-    # 2 RSI
-    value = rsi(prices)
     votes.append(
-        1 if value > 55 else -1 if value < 45 else 0
+        1 if rsi > 55 else
+        -1 if rsi < 45 else 0
     )
 
-    # 3 MACD
-    macd = ema(prices, 12) - ema(prices, 26)
-    votes.append(1 if macd > 0 else -1)
-
-    # 4 SMA
-    sma10 = sum(prices[-10:]) / 10
-    sma20 = sum(prices[-20:]) / 20
-    votes.append(1 if sma10 > sma20 else -1)
-
-    # 5 Momentum
     votes.append(
-        1 if prices[-1] > prices[-10] else -1
+        1 if macd > 0 else -1
     )
 
-    # 6 Short trend
     votes.append(
-        1 if prices[-1] > prices[-5] else -1
+        1 if sma10 > sma20 else -1
     )
 
-    # 7 Long trend
     votes.append(
-        1 if prices[-1] > prices[-20] else -1
+        1 if price > closes[-10] else -1
     )
 
-    # 8 Bollinger middle
-    middle = sum(prices[-20:]) / 20
-    votes.append(1 if prices[-1] > middle else -1)
+    previous_high = max(highs[-21:-1])
+    previous_low = min(lows[-21:-1])
 
-    # 9 Price action
-    votes.append(
-        1 if prices[-1] > prices[-2] else -1
-    )
-
-    # 10 Breakout
-    high = max(prices[-20:-1])
-    low = min(prices[-20:-1])
-
-    if prices[-1] > high:
+    if price > previous_high:
         votes.append(1)
-    elif prices[-1] < low:
+    elif price < previous_low:
         votes.append(-1)
     else:
         votes.append(0)
 
-    buy = votes.count(1)
-    sell = votes.count(-1)
+    buy_votes = votes.count(1)
+    sell_votes = votes.count(-1)
 
-    if buy >= 8:
+    agreement = (
+        max(buy_votes, sell_votes) / len(votes)
+    ) * 100
+
+    if buy_votes >= 4:
         direction = "BUY 🟢"
-        agreement = buy * 10
-    elif sell >= 8:
+    elif sell_votes >= 4:
         direction = "SELL 🔴"
-        agreement = sell * 10
     else:
         direction = "WAIT ⚪"
-        agreement = max(buy, sell) * 10
 
-    changes = [
-        prices[i] - prices[i - 1]
-        for i in range(1, len(prices))
-    ]
-
-    volatility = (
-        sum(abs(x) for x in changes[-20:]) / 20
-    )
+    atr = calculate_atr(highs, lows, closes)
 
     volatility_percent = (
-        volatility / prices[-1] * 100
-        if prices[-1] else 0
+        atr / price * 100 if price else 0
     )
 
-    if volatility_percent > 0.5:
-        risk = "مرتفع 🔴"
-    elif volatility_percent > 0.15:
-        risk = "متوسط 🟠"
+    risk_percent = min(
+        95,
+        max(5, volatility_percent * 50)
+    )
+
+    if risk_percent < 20:
+        risk_level = "منخفض 🟢"
+    elif risk_percent < 50:
+        risk_level = "متوسط 🟠"
     else:
-        risk = "منخفض 🟢"
+        risk_level = "مرتفع 🔴"
+
+    entry = price
+    stop_loss = None
+    target = None
+
+    if direction == "BUY 🟢":
+        stop_loss = entry - (atr * 1.5)
+        target = entry + (atr * 2)
+
+    elif direction == "SELL 🔴":
+        stop_loss = entry + (atr * 1.5)
+        target = entry - (atr * 2)
 
     return {
         "direction": direction,
-        "agreement": agreement,
-        "risk": risk,
-        "votes": f"{buy}/10 BUY و {sell}/10 SELL"
+        "agreement": round(agreement),
+        "risk": round(risk_percent, 1),
+        "risk_level": risk_level,
+        "entry": entry,
+        "stop_loss": stop_loss,
+        "target": target,
+        "buy_votes": buy_votes,
+        "sell_votes": sell_votes
     }
 
 
-async def refresh_all():
-    for symbol in SYMBOLS:
+async def refresh_markets():
+    async def scan_one(symbol):
         try:
-            prices = await asyncio.to_thread(
-                get_prices, symbol
+            data = await asyncio.to_thread(
+                fetch_market, symbol
             )
+            result = analyze_market(data)
 
-            result = analyze(prices)
-
-            if result:
-                market_data[symbol] = {
-                    "analysis": result,
-                    "updated": time.time()
-                }
+            market_data[symbol] = {
+                "result": result,
+                "updated": time.time()
+            }
 
         except Exception as error:
             log.warning("%s: %s", symbol, error)
 
+    await asyncio.gather(
+        *(scan_one(symbol) for symbol in SYMBOLS)
+    )
 
-def get_best():
+
+def get_best_signal():
     candidates = []
 
-    for symbol, data in market_data.items():
-        if time.time() - data["updated"] > 90:
+    for symbol, item in market_data.items():
+        if time.time() - item["updated"] > 60:
             continue
 
-        result = data["analysis"]
+        result = item["result"]
 
-        if result["direction"] != "WAIT ⚪":
-            candidates.append((symbol, result))
+        candidates.append((
+            symbol,
+            result
+        ))
 
     if not candidates:
         return None
 
+    # Prefer actual BUY/SELL signals, then strongest agreement.
+    active = [
+        item for item in candidates
+        if item[1]["direction"] != "WAIT ⚪"
+    ]
+
+    pool = active if active else candidates
+
     return max(
-        candidates,
-        key=lambda item: item[1]["agreement"]
+        pool,
+        key=lambda item: (
+            item[1]["agreement"],
+            -item[1]["risk"]
+        )
     )
+
+
+def format_price(value):
+    if value is None:
+        return "—"
+
+    if value >= 100:
+        return f"{value:.2f}"
+
+    if value >= 1:
+        return f"{value:.4f}"
+
+    return f"{value:.8f}"
+
+
+def build_message(best):
+    if best is None:
+        return (
+            "🤖 POCKET AI PRO\n\n"
+            "⚪ WAIT\n"
+            "📡 جاري تحليل العملات العشرة...\n"
+            "لم تصل بيانات كافية حالياً."
+        )
+
+    symbol, result = best
+
+    message = (
+        "🤖 POCKET AI PRO\n\n"
+        f"🪙 العملة: {symbol}\n"
+        f"📊 القرار: {result['direction']}\n"
+        f"🎯 توافق المؤشرات: {result['agreement']}%\n"
+        f"⚠️ الريسك التقديري: {result['risk']}%\n"
+        f"📍 مستوى الريسك: {result['risk_level']}\n"
+        f"💰 الدخول: {format_price(result['entry'])}\n"
+        f"🛑 وقف الخسارة: {format_price(result['stop_loss'])}\n"
+        f"🏆 الهدف: {format_price(result['target'])}\n\n"
+        f"🟢 مؤشرات شراء: {result['buy_votes']}/6\n"
+        f"🔴 مؤشرات بيع: {result['sell_votes']}/6\n\n"
+        "⏱️ فحص السوق: كل 5 ثوانٍ\n"
+        "🕯️ الفريم: دقيقة واحدة\n"
+        "⚠️ تحليل آلي غير مضمون."
+    )
+
+    return message
+
+
+async def notify_subscribers(app, message):
+    for chat_id in list(subscribers):
+        try:
+            await app.bot.send_message(
+                chat_id=chat_id,
+                text=message
+            )
+        except Exception as error:
+            log.warning(
+                "Telegram send error: %s", error
+            )
 
 
 async def scan_loop(app):
-    global running
+    global last_alert_key, last_alert_time
 
-    while running:
-        await refresh_all()
+    while True:
+        try:
+            await refresh_markets()
+            best = get_best_signal()
 
-        best = get_best()
-
-        if best:
-            symbol, result = best
-
-            message = (
-                "🤖 POCKET AI PRO\n\n"
-                "🏆 أفضل عملة حالياً: " + symbol + "\n"
-                "📊 الإشارة: " + result["direction"] + "\n"
-                "📈 توافق المؤشرات: " +
-                str(result["agreement"]) + "%\n"
-                "⚠️ المخاطرة: " + result["risk"] + "\n"
-                "🧠 الاستراتيجيات: " + result["votes"] + "\n\n"
-                "⏱️ تحديث: " + time.strftime("%H:%M:%S") +
-                "\n\n"
-                "⚠️ توافق المؤشرات ليس احتمال ربح."
-            )
-        else:
-            message = (
-                "🤖 POCKET AI PRO\n\n"
-                "🔍 جاري البحث في العملات الرقمية...\n"
-                "⚪ لا توجد فرصة واضحة حالياً."
-            )
-
-        for chat_id in list(subscribers):
-            try:
-                await app.bot.send_message(
-                    chat_id=chat_id,
-                    text=message
+            if best:
+                symbol, result = best
+                alert_key = (
+                    symbol,
+                    result["direction"]
                 )
-            except Exception as error:
-                log.warning("Telegram: %s", error)
+            else:
+                alert_key = ("NONE", "WAIT")
 
-        await asyncio.sleep(5)
+            now = time.time()
+
+            changed = alert_key != last_alert_key
+            reminder_due = now - last_alert_time >= 60
+
+            if subscribers and (changed or reminder_due):
+                message = build_message(best)
+
+                await notify_subscribers(
+                    app, message
+                )
+
+                last_alert_key = alert_key
+                last_alert_time = now
+
+        except Exception:
+            log.exception("Scanner error")
+
+        await asyncio.sleep(SCAN_INTERVAL)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global running
-
     subscribers.add(update.effective_chat.id)
-
-    if not running:
-        running = True
-        asyncio.create_task(scan_loop(context.application))
 
     await update.message.reply_text(
         "🤖 POCKET AI PRO\n\n"
-        "✅ Crypto scanner started\n"
-        "📊 10 العملات الرقمية\n"
-        "⏱️ الفحص كل 5 ثوانٍ\n"
-        "🏆 اختيار أفضل فرصة\n\n"
-        "/stop لإيقاف الإشعارات\n"
-        "/status حالة البوت"
+        "✅ تم تشغيل اشتراكك في الإشارات.\n"
+        "📡 نراقب 10 عملات رقمية.\n"
+        "⏱️ الفحص كل 5 ثوانٍ.\n"
+        "🕯️ الفريم: دقيقة واحدة.\n\n"
+        "/status - حالة السوق\n"
+        "/stop - إيقاف إشعاراتك"
     )
+
+    best = get_best_signal()
+
+    if best:
+        await update.message.reply_text(
+            build_message(best)
+        )
 
 
 async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -305,12 +403,17 @@ async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🤖 POCKET AI PRO\n"
+        "🤖 POCKET AI PRO\n\n"
         f"📊 العملات: {len(SYMBOLS)}\n"
-        f"📡 بيانات محللة: {len(market_data)}\n"
-        "⏱️ الفحص: كل 5 ثوانٍ\n"
-        "🕯️ الفريم: دقيقة واحدة"
+        f"📡 بيانات متوفرة: {len(market_data)}\n"
+        f"⏱️ الفحص: كل {SCAN_INTERVAL} ثوانٍ\n"
+        f"🕯️ الفريم: {TIMEFRAME}\n"
+        f"👥 المشتركين: {len(subscribers)}"
     )
+
+
+async def post_init(app):
+    app.create_task(scan_loop(app))
 
 
 def main():
@@ -319,7 +422,12 @@ def main():
             "TELEGRAM_TOKEN missing from GitHub Secrets"
         )
 
-    app = Application.builder().token(TOKEN).build()
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .post_init(post_init)
+        .build()
+    )
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("stop", stop))
